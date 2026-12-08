@@ -1,12 +1,13 @@
-from fastapi import FastAPI, HTTPException
+
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-import requests
 import yfinance as yf
 import pandas as pd
-import numpy as np
+import requests
 import io
+import time
 
-app = FastAPI()
+app = FastAPI(title="Nexus Alpha Pro Live Server")
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,170 +17,127 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-NSE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
-}
+MASTER_STOCKS_CACHE = []
+LAST_STOCKS_FETCH = 0
 
-session = requests.Session()
-session.headers.update(NSE_HEADERS)
-ALL_NSE_STOCKS = []
+def load_all_indian_stocks():
+    global MASTER_STOCKS_CACHE, LAST_STOCKS_FETCH
+    if MASTER_STOCKS_CACHE and (time.time() - LAST_STOCKS_FETCH < 43200):
+        return MASTER_STOCKS_CACHE
 
-def init_nse():
-    global ALL_NSE_STOCKS
+    stocks_map = {}
+
+    # Source 1: Official NSE Equity Archive
     try:
-        session.get("https://www.nseindia.com", timeout=6)
-    except Exception:
-        pass
-    try:
-        csv_url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
-        res = session.get(csv_url, timeout=10)
-        if res.status_code == 200:
+        session = requests.Session()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/csv,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.nseindia.com/"
+        }
+        session.get("https://www.nseindia.com", headers=headers, timeout=5)
+        res = session.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", headers=headers, timeout=10)
+        if res.status_code == 200 and "SYMBOL" in res.text:
             df = pd.read_csv(io.StringIO(res.text))
-            df.columns = [c.strip() for c in df.columns]
-            stocks = []
             for _, row in df.iterrows():
-                sym = str(row.get("SYMBOL", "")).strip()
-                name = str(row.get("NAME OF COMPANY", "")).strip()
-                if sym and sym != "nan":
-                    stocks.append({"symbol": sym, "name": name, "exchange": "NSE"})
-            if stocks:
-                ALL_NSE_STOCKS = stocks
+                sym = str(row.get("SYMBOL", "")).strip().upper()
+                name = str(row.get("NAME OF COMPANY", sym)).strip()
+                if sym and sym != "NAN":
+                    stocks_map[sym] = {"symbol": sym, "name": name, "exchange": "NSE"}
     except Exception:
         pass
 
-init_nse()
-
-def fetch_nse_direct(symbol: str):
-    url = f"https://www.nseindia.com/api/quote-equity?symbol={symbol}"
-    res = session.get(url, timeout=5)
-    if res.status_code in (401, 403):
+    # Source 2: Public NSE-BSE Equity Mirror Fallback (Ensures 2,200+ stocks)
+    if len(stocks_map) < 500:
         try:
-            session.get("https://www.nseindia.com", timeout=5)
-            res = session.get(url, timeout=5)
+            ind_mirror = "https://raw.githubusercontent.com/akashgarg07/NSE-Stock-List/main/EQUITY_L.csv"
+            r2 = requests.get(ind_mirror, timeout=8)
+            if r2.status_code == 200 and "SYMBOL" in r2.text:
+                df2 = pd.read_csv(io.StringIO(r2.text))
+                for _, row in df2.iterrows():
+                    sym = str(row.get("SYMBOL", "")).strip().upper()
+                    name = str(row.get("NAME OF COMPANY", sym)).strip()
+                    if sym and sym != "NAN" and sym not in stocks_map:
+                        stocks_map[sym] = {"symbol": sym, "name": name, "exchange": "NSE"}
         except Exception:
-            return None
-    if res.status_code == 200:
-        data = res.json()
-        p = data.get("priceInfo", {})
-        last_price = p.get("lastPrice")
-        if last_price is not None:
-            hl = p.get("intraDayHighLow", {})
-            return {
-                "symbol": symbol,
-                "exchange": "NSE",
-                "price": round(float(last_price), 2),
-                "open": round(float(p.get("open", last_price)), 2),
-                "high": round(float(hl.get("max", last_price)), 2),
-                "low": round(float(hl.get("min", last_price)), 2),
-                "prevClose": round(float(p.get("previousClose", last_price)), 2),
-                "change": round(float(p.get("change", 0)), 2),
-                "pChange": round(float(p.get("pChange", 0)), 2),
-                "timestamp": data.get("metadata", {}).get("lastUpdateTime", ""),
-                "source": "NSE_OFFICIAL_LIVE"
-            }
-    return None
+            pass
+
+    if stocks_map:
+        MASTER_STOCKS_CACHE = list(stocks_map.values())
+        LAST_STOCKS_FETCH = time.time()
+
+    return MASTER_STOCKS_CACHE
 
 @app.get("/")
-def health():
-    return {
-        "status": "ONLINE",
-        "total_nse_stocks_loaded": len(ALL_NSE_STOCKS),
-        "feed": "100% Real-Time Zero-Delay NSE/BSE"
-    }
+@app.get("/ping")
+def ping():
+    return {"status": "online", "service": "nexus-live-server", "ts": int(time.time())}
 
 @app.get("/api/stocks")
-def search_stocks(q: str = ""):
-    if not ALL_NSE_STOCKS:
-        init_nse()
-    query = q.upper().strip()
-    if not query:
-        return {"count": len(ALL_NSE_STOCKS), "stocks": ALL_NSE_STOCKS}
-    matched = [
-        s for s in ALL_NSE_STOCKS
-        if query in s["symbol"] or query in s["name"].upper()
-    ]
-    return {"count": len(matched), "stocks": matched[:100]}
+def get_all_stocks():
+    return load_all_indian_stocks()
 
-@app.get("/api/quote/{symbol}")
-def get_quote(symbol: str, exchange: str = "NSE"):
-    sym = symbol.upper().strip()
-    exch = exchange.upper().strip()
-
-    if exch == "NSE":
-        nse_data = fetch_nse_direct(sym)
-        if nse_data:
-            return nse_data
-
+@app.get("/api/stock")
+def get_live_stock(
+    symbol: str = Query("SUZLON"),
+    exchange: str = Query("NSE"),
+    interval: str = Query("5m")
+):
+    sym = symbol.strip().upper().replace(".NS", "").replace(".BO", "")
+    exch = exchange.strip().upper()
     suffix = ".BO" if exch == "BSE" else ".NS"
+
+    period_map = {
+        "1m": "1d",
+        "5m": "5d",
+        "15m": "5d",
+        "1h": "1mo",
+        "1d": "6mo"
+    }
+    yf_interval = interval if interval in period_map else "5m"
+    yf_period = period_map[yf_interval]
+
     try:
         ticker = yf.Ticker(f"{sym}{suffix}")
-        fast = ticker.fast_info
-        last_price = fast.get("lastPrice") or fast.get("regularMarketPrice")
-        if last_price:
-            prev_close = fast.get("previousClose") or last_price
-            change = float(last_price) - float(prev_close)
-            p_change = (change / float(prev_close) * 100) if prev_close else 0
-            return {
-                "symbol": sym,
-                "exchange": exch,
-                "price": round(float(last_price), 2),
-                "open": round(float(fast.get("open") or last_price), 2),
-                "high": round(float(fast.get("dayHigh") or last_price), 2),
-                "low": round(float(fast.get("dayLow") or last_price), 2),
-                "prevClose": round(float(prev_close), 2),
-                "change": round(change, 2),
-                "pChange": round(p_change, 2),
-                "source": "EXCHANGE_LIVE"
-            }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=f"{sym} not found on {exch}: {str(e)}")
+        hist = ticker.history(period=yf_period, interval=yf_interval, prepost=False)
 
-    raise HTTPException(status_code=404, detail=f"{sym} not found on {exch}")
+        if hist.empty and suffix == ".NS":
+            exch = "BSE"
+            ticker = yf.Ticker(f"{sym}.BO")
+            hist = ticker.history(period=yf_period, interval=yf_interval, prepost=False)
 
-@app.get("/api/history/{symbol}")
-def get_history(symbol: str, exchange: str = "NSE", interval: str = "1m", period: str = "1d"):
-    sym = symbol.upper().strip()
-    exch = exchange.upper().strip()
-    suffix = ".BO" if exch == "BSE" else ".NS"
-
-    live_quote = fetch_nse_direct(sym) if exch == "NSE" else None
-
-    try:
-        df = yf.download(f"{sym}{suffix}", period=period, interval=interval, progress=False)
-        if df.empty:
-            raise HTTPException(status_code=404, detail="Chart data unavailable")
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
+        if hist.empty:
+            return {"error": f"No exchange data for {sym}", "price": 0}
 
         candles = []
-        for idx, row in df.iterrows():
-            if pd.isna(row["Close"]):
-                continue
+        for ts, row in hist.iterrows():
             candles.append({
-                "time": int(idx.timestamp()),
+                "time": int(ts.timestamp()),
                 "open": round(float(row["Open"]), 2),
                 "high": round(float(row["High"]), 2),
                 "low": round(float(row["Low"]), 2),
                 "close": round(float(row["Close"]), 2),
-                "volume": int(row["Volume"]) if not pd.isna(row["Volume"]) else 0
+                "volume": int(row.get("Volume", 0))
             })
 
-        if candles and live_quote:
-            exact_price = live_quote["price"]
-            candles[-1]["close"] = exact_price
-            if exact_price > candles[-1]["high"]:
-                candles[-1]["high"] = exact_price
-            if exact_price < candles[-1]["low"]:
-                candles[-1]["low"] = exact_price
+        last_price = round(float(hist.iloc[-1]["Close"]), 2)
+        open_price = round(float(hist.iloc[0]["Open"]), 2)
+
+        daily = ticker.history(period="5d", interval="1d")
+        if len(daily) >= 2:
+            prev_close = round(float(daily.iloc[-2]["Close"]), 2)
+            today_open = round(float(daily.iloc[-1]["Open"]), 2)
+        else:
+            prev_close = open_price
+            today_open = open_price
 
         return {
             "symbol": sym,
             "exchange": exch,
-            "livePrice": live_quote["price"] if live_quote else (candles[-1]["close"] if candles else 0),
-            "candles": candles
+            "price": last_price,
+            "open": today_open,
+            "prev_close": prev_close,
+            "candles": candles[-120:]
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"error": str(e), "price": 0}
