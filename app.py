@@ -19,7 +19,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+# आपके Render Environment Variable के ठीक उसी नाम से टोकन पढ़ेगा
+UPSTOX_TOKEN = (
+    os.getenv("UPSTOCK_ACCESS_TOKEN", "").strip()
+    or os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+)
 INSTRUMENT_MAP = {}
 LAST_MAP_LOAD = 0
 
