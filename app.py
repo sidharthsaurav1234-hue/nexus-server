@@ -19,17 +19,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# आपके Render Environment Variable के ठीक उसी नाम से टोकन पढ़ेगा
 UPSTOX_TOKEN = (
     os.getenv("UPSTOCK_ACCESS_TOKEN", "").strip()
     or os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 )
 INSTRUMENT_MAP = {}
+INSTRUMENT_LIST = []
 LAST_MAP_LOAD = 0
 
 
 def load_upstox_instruments():
-    global INSTRUMENT_MAP, LAST_MAP_LOAD
+    global INSTRUMENT_MAP, INSTRUMENT_LIST, LAST_MAP_LOAD
     if INSTRUMENT_MAP and (time.time() - LAST_MAP_LOAD < 43200):
         return INSTRUMENT_MAP
 
@@ -38,23 +38,40 @@ def load_upstox_instruments():
         "https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz",
     ]
     new_map = {}
+    new_list = []
+    seen = set()
+
     for url in urls:
         try:
             req = urllib.request.urlopen(url, timeout=15)
             raw = gzip.decompress(req.read()).decode("utf-8")
             items = json.loads(raw)
             for item in items:
-                if item.get("segment") in ("NSE_EQ", "BSE_EQ") and item.get("instrument_type") in ("EQ", "BE", "SM", "A", "B", "X", "XT"):
+                seg = item.get("segment")
+                itype = item.get("instrument_type")
+                if seg in ("NSE_EQ", "BSE_EQ") and itype in ("EQ", "BE", "SM", "A", "B", "X", "XT"):
                     sym = str(item.get("trading_symbol", "")).upper().strip()
+                    name = str(item.get("name", sym)).strip()
                     ikey = item.get("instrument_key")
+                    exch = "NSE" if seg == "NSE_EQ" else "BSE"
                     if sym and ikey:
-                        if sym not in new_map or item.get("segment") == "NSE_EQ":
+                        if sym not in new_map or seg == "NSE_EQ":
                             new_map[sym] = ikey
+                        key_pair = f"{sym}:{exch}"
+                        if key_pair not in seen:
+                            seen.add(key_pair)
+                            new_list.append({
+                                "symbol": sym,
+                                "name": name,
+                                "exchange": exch,
+                                "instrument_key": ikey,
+                            })
         except Exception as e:
             print(f"Instrument load warning ({url}): {e}")
 
     if new_map:
         INSTRUMENT_MAP = new_map
+        INSTRUMENT_LIST = new_list
         LAST_MAP_LOAD = time.time()
     return INSTRUMENT_MAP
 
@@ -81,7 +98,6 @@ def fetch_upstox_stock(clean_symbol: str):
         "Authorization": f"Bearer {UPSTOX_TOKEN}",
     }
 
-    # 1. लाइव कोट (LTP, Open, High, Low, Prev Close)
     quote_url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={ikey}"
     q_res = requests.get(quote_url, headers=headers, timeout=8)
     if q_res.status_code != 200:
@@ -102,7 +118,6 @@ def fetch_upstox_stock(clean_symbol: str):
     if ltp <= 0:
         return None
 
-    # 2. पिछला क्लोज़ और 2-Day High/Low
     two_day_high = today_high
     two_day_low = today_low
     try:
@@ -119,7 +134,6 @@ def fetch_upstox_stock(clean_symbol: str):
     except Exception:
         pass
 
-    # 3. इंट्राडे चार्ट कैंडल्स (Unix सेकंड टाइमस्टैम्प के साथ)
     chart_candles = []
     try:
         intra_url = f"https://api.upstox.com/v2/historical-candle/intraday/{ikey}/1minute"
@@ -136,6 +150,26 @@ def fetch_upstox_stock(clean_symbol: str):
             })
     except Exception:
         pass
+
+    # यदि मार्केट बंद होने पर आज की इंट्राडे कैंडल खाली हों तो पिछले 5 दिनों के 15-मिनट कैंडल भरें ताकि चार्ट कभी खाली न रहे
+    if len(chart_candles) < 5:
+        try:
+            to_d = datetime.now().strftime("%Y-%m-%d")
+            from_d = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
+            h_intra = f"https://api.upstox.com/v2/historical-candle/{ikey}/30minute/{to_d}/{from_d}"
+            hi_res = requests.get(h_intra, headers=headers, timeout=6).json()
+            raw_hi = hi_res.get("data", {}).get("candles", [])
+            for c in reversed(raw_hi):
+                chart_candles.append({
+                    "time": to_unix_ts(c[0]),
+                    "open": round(float(c[1]), 2),
+                    "high": round(float(c[2]), 2),
+                    "low": round(float(c[3]), 2),
+                    "close": round(float(c[4]), 2),
+                    "volume": int(c[5]),
+                })
+        except Exception:
+            pass
 
     return {
         "symbol": clean_symbol,
@@ -173,7 +207,7 @@ def fetch_fallback_stock(symbol: str):
     today_high = round(float(last_row["High"]), 2)
     today_low = round(float(last_row["Low"]), 2)
 
-    intra = ticker.history(period="1d", interval="5m")
+    intra = ticker.history(period="2d", interval="5m")
     candles = []
     for idx, row in intra.iterrows():
         candles.append({
@@ -203,7 +237,31 @@ def fetch_fallback_stock(symbol: str):
 @app.get("/")
 @app.get("/ping")
 def ping():
-    return {"status": "alive", "upstox_configured": bool(UPSTOX_TOKEN)}
+    load_upstox_instruments()
+    return {
+        "status": "alive",
+        "upstox_configured": bool(UPSTOX_TOKEN),
+        "total_instruments": len(INSTRUMENT_LIST),
+    }
+
+
+@app.get("/api/search")
+def search_stocks(q: str = Query(..., min_length=1)):
+    load_upstox_instruments()
+    query = q.upper().strip()
+    exact = []
+    starts = []
+    contains = []
+    for item in INSTRUMENT_LIST:
+        sym = item["symbol"]
+        name = item["name"].upper()
+        if sym == query:
+            exact.append(item)
+        elif sym.startswith(query):
+            starts.append(item)
+        elif query in sym or query in name:
+            contains.append(item)
+    return {"results": (exact + starts + contains)[:30]}
 
 
 @app.get("/api/stock")
