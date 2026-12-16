@@ -1,6 +1,7 @@
 import os
 import gzip
 import json
+import math
 import time
 import urllib.request
 import urllib.parse
@@ -285,6 +286,425 @@ def fetch_upstox_daily_2d(instrument_key):
     return 0.0, 0.0, 0.0
 
 
+# ==============================================================================
+# NEXUS ALPHA PRO - 10-IN-1 INSTITUTIONAL & TECHNICAL ENGINE (PURE PYTHON)
+# ==============================================================================
+
+def _ema_series(values, period):
+    if not values:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append((v * k) + (out[-1] * (1.0 - k)))
+    return out
+
+
+def _sma_series(values, period):
+    out = []
+    running = 0.0
+    for i, v in enumerate(values):
+        running += v
+        if i >= period:
+            running -= values[i - period]
+        denom = period if i >= period - 1 else (i + 1)
+        out.append(running / denom)
+    return out
+
+
+def _rsi_series(closes, period=14):
+    n = len(closes)
+    if n == 0:
+        return []
+    rsis = [50.0] * n
+    if n <= period:
+        return rsis
+    gains = []
+    losses = []
+    for i in range(1, period + 1):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    rsis[period] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    for i in range(period + 1, n):
+        diff = closes[i] - closes[i - 1]
+        g = max(diff, 0.0)
+        l = max(-diff, 0.0)
+        avg_gain = ((avg_gain * (period - 1)) + g) / period
+        avg_loss = ((avg_loss * (period - 1)) + l) / period
+        rsis[i] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    return rsis
+
+
+def _find_swings(candles, left=3, right=3):
+    highs = []
+    lows = []
+    n = len(candles)
+    for i in range(left, n - right):
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        if all(h >= candles[j]["high"] for j in range(i - left, i + right + 1) if j != i):
+            highs.append((i, candles[i]["time"], h))
+        if all(l <= candles[j]["low"] for j in range(i - left, i + right + 1) if j != i):
+            lows.append((i, candles[i]["time"], l))
+    return highs, lows
+
+
+def compute_pro_analysis(candles):
+    if not candles or len(candles) < 5:
+        return {
+            "ready": False,
+            "verdict": "WAIT",
+            "score": 0,
+            "summary": "Insufficient candle history for institutional scan."
+        }
+
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    vols = [c["volume"] for c in candles]
+    last = candles[-1]
+    curr_price = last["close"]
+
+    # 1. VWAP (Resets per IST trading date)
+    vwap_line = []
+    cum_pv = 0.0
+    cum_vol = 0.0
+    active_day = None
+    for c in candles:
+        c_day = datetime.fromtimestamp(c["time"], tz=IST).date()
+        if c_day != active_day:
+            active_day = c_day
+            cum_pv = 0.0
+            cum_vol = 0.0
+        typical = (c["high"] + c["low"] + c["close"]) / 3.0
+        v = c["volume"] if c["volume"] > 0 else 1
+        cum_pv += typical * v
+        cum_vol += v
+        vwap_val = round(cum_pv / cum_vol, 2)
+        vwap_line.append({"time": c["time"], "value": vwap_val})
+
+    curr_vwap = vwap_line[-1]["value"]
+    vwap_bias = "BUY" if curr_price >= curr_vwap else "SELL"
+
+    # 2. MA CROSSOVER (EMA 9 / EMA 21 + SMA 50 / SMA 200)
+    ema9 = _ema_series(closes, 9)
+    ema21 = _ema_series(closes, 21)
+    sma50 = _sma_series(closes, 50)
+    sma200 = _sma_series(closes, 200)
+
+    ema9_line = [{"time": candles[i]["time"], "value": round(ema9[i], 2)} for i in range(len(candles))]
+    ema21_line = [{"time": candles[i]["time"], "value": round(ema21[i], 2)} for i in range(len(candles))]
+
+    ma_cross_event = "NONE"
+    if len(candles) >= 3:
+        if ema9[-2] <= ema21[-2] and ema9[-1] > ema21[-1]:
+            ma_cross_event = "GOLDEN_BULLISH_CROSS"
+        elif ema9[-2] >= ema21[-2] and ema9[-1] < ema21[-1]:
+            ma_cross_event = "DEATH_BEARISH_CROSS"
+    ma_bias = "BUY" if ema9[-1] > ema21[-1] else "SELL"
+
+    # 3. SWING HIGHS & LOWS (Foundation for SMC, Fib, Trendlines)
+    swing_highs, swing_lows = _find_swings(candles, left=3, right=2)
+    recent_high = max(highs[-60:])
+    recent_low = min(lows[-60:])
+    last_sh = swing_highs[-1][2] if swing_highs else recent_high
+    last_sl = swing_lows[-1][2] if swing_lows else recent_low
+
+    # 4. SMC (Structure BOS / CHoCH + Liquidity Pools BSL / SSL)
+    smc_structure = "RANGE"
+    if curr_price > last_sh:
+        smc_structure = "BULLISH_BOS"
+    elif curr_price < last_sl:
+        smc_structure = "BEARISH_BOS"
+    elif len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        if swing_highs[-1][2] > swing_highs[-2][2] and swing_lows[-1][2] > swing_lows[-2][2]:
+            smc_structure = "UPTREND_HH_HL"
+        elif swing_highs[-1][2] < swing_highs[-2][2] and swing_lows[-1][2] < swing_lows[-2][2]:
+            smc_structure = "DOWNTREND_LH_LL"
+        else:
+            smc_structure = "CHOCH_TRANSITION"
+
+    smc_bias = "BUY" if smc_structure in ("BULLISH_BOS", "UPTREND_HH_HL") else (
+        "SELL" if smc_structure in ("BEARISH_BOS", "DOWNTREND_LH_LL") else "NEUTRAL"
+    )
+
+    # 5. ICT (Killzones in IST + Fair Value Gaps FVG)
+    now_ist = datetime.now(IST)
+    hm = now_ist.hour * 60 + now_ist.minute
+    if 555 <= hm <= 630:       # 09:15 - 10:30 IST
+        ict_session = "NSE_OPEN_KILLZONE"
+    elif 750 <= hm <= 870:     # 12:30 - 14:30 IST
+        ict_session = "LONDON_KILLZONE"
+    elif 870 < hm <= 930:      # 14:30 - 15:30 IST
+        ict_session = "NY_OVERLAP_CLOSE_KZ"
+    else:
+        ict_session = "OFF_SESSION"
+
+    fvgs = []
+    for i in range(2, len(candles)):
+        c0 = candles[i - 2]
+        c2 = candles[i]
+        # Bullish FVG: candle[i].low > candle[i-2].high
+        if c2["low"] > c0["high"] and curr_price >= c0["high"]:
+            fvgs.append({
+                "type": "BULLISH_FVG",
+                "top": round(c2["low"], 2),
+                "bottom": round(c0["high"], 2),
+                "time": candles[i - 1]["time"]
+            })
+        # Bearish FVG: candle[i].high < candle[i-2].low
+        elif c2["high"] < c0["low"] and curr_price <= c0["low"]:
+            fvgs.append({
+                "type": "BEARISH_FVG",
+                "top": round(c0["low"], 2),
+                "bottom": round(c2["high"], 2),
+                "time": candles[i - 1]["time"]
+            })
+    active_fvgs = fvgs[-4:]
+    ict_bias = "BUY" if (active_fvgs and active_fvgs[-1]["type"] == "BULLISH_FVG") else (
+        "SELL" if (active_fvgs and active_fvgs[-1]["type"] == "BEARISH_FVG") else "NEUTRAL"
+    )
+
+    # 6. ORDER BLOCKS (Last opposite candle before impulsive move)
+    order_blocks = []
+    for i in range(1, len(candles) - 2):
+        c = candles[i]
+        nxt = candles[i + 1]
+        body_c = abs(c["close"] - c["open"])
+        body_nxt = abs(nxt["close"] - nxt["open"])
+        if body_c > 0 and body_nxt > body_c * 1.8:
+            # Bearish candle followed by strong bullish impulse -> Bullish OB
+            if c["close"] < c["open"] and nxt["close"] > nxt["open"] and curr_price >= c["low"]:
+                order_blocks.append({
+                    "type": "BULLISH_OB",
+                    "top": round(c["high"], 2),
+                    "bottom": round(c["low"], 2),
+                    "time": c["time"]
+                })
+            # Bullish candle followed by strong bearish impulse -> Bearish OB
+            elif c["close"] > c["open"] and nxt["close"] < nxt["open"] and curr_price <= c["high"]:
+                order_blocks.append({
+                    "type": "BEARISH_OB",
+                    "top": round(c["high"], 2),
+                    "bottom": round(c["low"], 2),
+                    "time": c["time"]
+                })
+    active_obs = order_blocks[-4:]
+    ob_bias = "BUY" if (active_obs and active_obs[-1]["type"] == "BULLISH_OB") else (
+        "SELL" if (active_obs and active_obs[-1]["type"] == "BEARISH_OB") else "NEUTRAL"
+    )
+
+    # 7. FIBONACCI RETRACEMENT (Auto Swing High to Swing Low)
+    fib_diff = max(recent_high - recent_low, 0.01)
+    is_upswing = highs[-30:].index(max(highs[-30:])) >= lows[-30:].index(min(lows[-30:])) if len(highs) >= 30 else True
+    if is_upswing:
+        fib_levels = {
+            "0.0": round(recent_high, 2),
+            "23.6": round(recent_high - 0.236 * fib_diff, 2),
+            "38.2": round(recent_high - 0.382 * fib_diff, 2),
+            "50.0": round(recent_high - 0.500 * fib_diff, 2),
+            "61.8": round(recent_high - 0.618 * fib_diff, 2),
+            "78.6": round(recent_high - 0.786 * fib_diff, 2),
+            "100.0": round(recent_low, 2)
+        }
+    else:
+        fib_levels = {
+            "0.0": round(recent_low, 2),
+            "23.6": round(recent_low + 0.236 * fib_diff, 2),
+            "38.2": round(recent_low + 0.382 * fib_diff, 2),
+            "50.0": round(recent_low + 0.500 * fib_diff, 2),
+            "61.8": round(recent_low + 0.618 * fib_diff, 2),
+            "78.6": round(recent_low + 0.786 * fib_diff, 2),
+            "100.0": round(recent_high, 2)
+        }
+    fib_bias = "BUY" if curr_price >= fib_levels["50.0"] else "SELL"
+
+    # 8. BREAKOUTS (20-candle range + volume surge)
+    lookback = candles[-21:-1] if len(candles) >= 21 else candles[:-1]
+    res_level = max(c["high"] for c in lookback)
+    sup_level = min(c["low"] for c in lookback)
+    avg_vol = sum(c["volume"] for c in lookback) / max(len(lookback), 1)
+    vol_ratio = round((last["volume"] / avg_vol), 2) if avg_vol > 0 else 1.0
+
+    if curr_price > res_level:
+        breakout_status = "BULLISH_BREAKOUT"
+        breakout_bias = "BUY"
+    elif curr_price < sup_level:
+        breakout_status = "BEARISH_BREAKDOWN"
+        breakout_bias = "SELL"
+    else:
+        breakout_status = "INSIDE_RANGE"
+        breakout_bias = "NEUTRAL"
+
+    # 9. RSI DIVERGENCE (RSI 14 + Pivot Comparison)
+    rsi_vals = _rsi_series(closes, 14)
+    curr_rsi = round(rsi_vals[-1], 2)
+    rsi_div = "NONE"
+    if len(swing_lows) >= 2:
+        idx1, _, p1 = swing_lows[-2]
+        idx2, _, p2 = swing_lows[-1]
+        if p2 < p1 and rsi_vals[idx2] > rsi_vals[idx1]:
+            rsi_div = "BULLISH_DIVERGENCE"
+    if rsi_div == "NONE" and len(swing_highs) >= 2:
+        idx1, _, p1 = swing_highs[-2]
+        idx2, _, p2 = swing_highs[-1]
+        if p2 > p1 and rsi_vals[idx2] < rsi_vals[idx1]:
+            rsi_div = "BEARISH_DIVERGENCE"
+
+    if rsi_div == "BULLISH_DIVERGENCE" or curr_rsi < 35:
+        rsi_bias = "BUY"
+    elif rsi_div == "BEARISH_DIVERGENCE" or curr_rsi > 70:
+        rsi_bias = "SELL"
+    else:
+        rsi_bias = "BUY" if curr_rsi >= 52 else ("SELL" if curr_rsi <= 48 else "NEUTRAL")
+
+    # 10. LONDON BREAKOUT (11:30 - 13:30 IST Pre-London Box vs Current Price)
+    today_date = datetime.fromtimestamp(last["time"], tz=IST).date()
+    london_box_candles = []
+    for c in candles:
+        dt = datetime.fromtimestamp(c["time"], tz=IST)
+        if dt.date() == today_date:
+            mins = dt.hour * 60 + dt.minute
+            if 690 <= mins <= 810:  # 11:30 AM to 1:30 PM IST
+                london_box_candles.append(c)
+
+    if london_box_candles:
+        lon_high = round(max(c["high"] for c in london_box_candles), 2)
+        lon_low = round(min(c["low"] for c in london_box_candles), 2)
+        if curr_price > lon_high:
+            lon_status = "LONDON_BULL_BREAKOUT"
+            lon_bias = "BUY"
+        elif curr_price < lon_low:
+            lon_status = "LONDON_BEAR_BREAKOUT"
+            lon_bias = "SELL"
+        else:
+            lon_status = "LONDON_CONSOLIDATION"
+            lon_bias = "NEUTRAL"
+    else:
+        lon_high = round(res_level, 2)
+        lon_low = round(sup_level, 2)
+        lon_status = "PENDING_SESSION"
+        lon_bias = "NEUTRAL"
+
+    # 11. TRENDLINES (Projected Support & Resistance Diagonal Rays)
+    trendlines = {"support": [], "resistance": []}
+    if len(swing_lows) >= 2:
+        i1, t1, p1 = swing_lows[-2]
+        i2, t2, p2 = swing_lows[-1]
+        slope = (p2 - p1) / max(i2 - i1, 1)
+        p_end = round(p2 + slope * ((len(candles) - 1) - i2), 2)
+        trendlines["support"] = [
+            {"time": t1, "value": round(p1, 2)},
+            {"time": last["time"], "value": p_end}
+        ]
+    if len(swing_highs) >= 2:
+        i1, t1, p1 = swing_highs[-2]
+        i2, t2, p2 = swing_highs[-1]
+        slope = (p2 - p1) / max(i2 - i1, 1)
+        p_end = round(p2 + slope * ((len(candles) - 1) - i2), 2)
+        trendlines["resistance"] = [
+            {"time": t1, "value": round(p1, 2)},
+            {"time": last["time"], "value": p_end}
+        ]
+    tl_bias = "NEUTRAL"
+    if trendlines["support"] and curr_price > trendlines["support"][-1]["value"]:
+        tl_bias = "BUY"
+    if trendlines["resistance"] and curr_price < trendlines["resistance"][-1]["value"] and tl_bias == "NEUTRAL":
+        tl_bias = "SELL"
+
+    # UNIFIED 10-MODULE CONFLUENCE SCORE
+    signals = [
+        ("SMC", smc_bias, smc_structure),
+        ("ICT", ict_bias, f"{ict_session} | {len(active_fvgs)} FVG"),
+        ("FIBONACCI", fib_bias, f"50%: {fib_levels['50.0']} | 61.8%: {fib_levels['61.8']}"),
+        ("ORDER_BLOCKS", ob_bias, active_obs[-1]["type"] if active_obs else "NONE"),
+        ("BREAKOUTS", breakout_bias, f"{breakout_status} ({vol_ratio}x Vol)"),
+        ("RSI_DIVERGENCE", rsi_bias, f"RSI {curr_rsi} | {rsi_div}"),
+        ("MA_CROSSOVER", ma_bias, f"EMA9 {round(ema9[-1], 2)} / EMA21 {round(ema21[-1], 2)}"),
+        ("LONDON_BREAKOUT", lon_bias, f"{lon_status} ({lon_low}-{lon_high})"),
+        ("VWAP", vwap_bias, f"VWAP {curr_vwap}"),
+        ("TRENDLINES", tl_bias, "ACTIVE_RAYS")
+    ]
+
+    buy_votes = sum(1 for _, b, _ in signals if b == "BUY")
+    sell_votes = sum(1 for _, b, _ in signals if b == "SELL")
+
+    if buy_votes >= 6 and buy_votes > sell_votes:
+        verdict = "STRONG BUY"
+    elif buy_votes > sell_votes:
+        verdict = "BUY"
+    elif sell_votes >= 6 and sell_votes > buy_votes:
+        verdict = "STRONG SELL"
+    elif sell_votes > buy_votes:
+        verdict = "SELL"
+    else:
+        verdict = "WAIT"
+
+    return {
+        "ready": True,
+        "verdict": verdict,
+        "buy_votes": buy_votes,
+        "sell_votes": sell_votes,
+        "modules": [{"name": n, "bias": b, "detail": d} for n, b, d in signals],
+        "smc": {
+            "structure": smc_structure,
+            "bsl": round(last_sh, 2),
+            "ssl": round(last_sl, 2),
+            "bias": smc_bias
+        },
+        "ict": {
+            "killzone": ict_session,
+            "fvgs": active_fvgs,
+            "bias": ict_bias
+        },
+        "fibonacci": {
+            "levels": fib_levels,
+            "bias": fib_bias
+        },
+        "order_blocks": {
+            "zones": active_obs,
+            "bias": ob_bias
+        },
+        "breakouts": {
+            "status": breakout_status,
+            "resistance": round(res_level, 2),
+            "support": round(sup_level, 2),
+            "volume_ratio": vol_ratio,
+            "bias": breakout_bias
+        },
+        "rsi_divergence": {
+            "rsi": curr_rsi,
+            "divergence": rsi_div,
+            "bias": rsi_bias
+        },
+        "ma_crossover": {
+            "ema9": round(ema9[-1], 2),
+            "ema21": round(ema21[-1], 2),
+            "sma50": round(sma50[-1], 2),
+            "sma200": round(sma200[-1], 2),
+            "event": ma_cross_event,
+            "ema9_line": ema9_line,
+            "ema21_line": ema21_line,
+            "bias": ma_bias
+        },
+        "london_breakout": {
+            "status": lon_status,
+            "high": lon_high,
+            "low": lon_low,
+            "bias": lon_bias
+        },
+        "vwap": {
+            "current": curr_vwap,
+            "line": vwap_line,
+            "bias": vwap_bias
+        },
+        "trendlines": trendlines
+    }
+
+
 @app.route("/")
 def health():
     load_upstox_instruments()
@@ -404,6 +824,7 @@ def get_stock_quote():
 
     und_sym = rec.get("underlying_symbol") or UNDERLYING_ALIAS.get(rec["symbol"], rec["symbol"])
     has_fo = und_sym in MASTER_CACHE["fo_by_underlying"] and len(MASTER_CACHE["fo_by_underlying"][und_sym]) > 0
+    pro_analysis = compute_pro_analysis(candles)
 
     return jsonify({
         "source": source,
@@ -427,7 +848,8 @@ def get_stock_quote():
         "two_day_low": round(two_day_low, 2),
         "oi": oi,
         "volume": volume,
-        "candles": candles
+        "candles": candles,
+        "pro_analysis": pro_analysis
     })
 
 
