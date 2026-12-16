@@ -1,6 +1,2 @@
-fastapi
-uvicorn
-requests
-yfinance
-pandas
-numpy
+flask
+gunicorn
