@@ -6,23 +6,29 @@ import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
-from flask_cors import CORS
 
 app = Flask(__name__)
-CORS(app)
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization"
+    response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+    return response
+
 
 UPSTOX_TOKEN = os.environ.get("UPSTOX_ACCESS_TOKEN", "").strip()
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# In-memory cache for Upstox complete NSE & BSE Master Instruments
 MASTER_CACHE = {
     "loaded_at": 0,
-    "eq_list": [],        # NSE_EQ & BSE_EQ
-    "index_list": [],     # NSE_INDEX & BSE_INDEX
-    "fo_list": [],        # NSE_FO & BSE_FO (All Index & Stock Options + Futures)
-    "by_key": {},         # instrument_key -> dict
-    "by_symbol": {},      # trading_symbol -> dict
-    "fo_by_underlying": {}  # underlying_symbol -> list of FO contracts
+    "eq_list": [],
+    "index_list": [],
+    "fo_list": [],
+    "by_key": {},
+    "by_symbol": {},
+    "fo_by_underlying": {}
 }
 
 INDEX_KEY_MAP = {
@@ -80,7 +86,6 @@ def format_expiry_ms(exp_val):
 
 def load_upstox_instruments(force=False):
     now = time.time()
-    # Refresh master list every 6 hours
     if not force and MASTER_CACHE["loaded_at"] > 0 and (now - MASTER_CACHE["loaded_at"]) < 21600:
         return
 
@@ -138,7 +143,6 @@ def load_upstox_instruments(force=False):
 
             if seg in ("NSE_EQ", "BSE_EQ") and itype == "EQ":
                 eq_list.append(rec)
-                # Prefer NSE_EQ as primary symbol lookup
                 if tsym not in by_symbol or seg == "NSE_EQ":
                     by_symbol[tsym] = rec
 
@@ -168,7 +172,6 @@ def resolve_instrument(symbol_or_key):
     raw = str(symbol_or_key or "").strip()
     upper = raw.upper()
 
-    # Direct instrument_key (e.g. NSE_EQ|INE002A01018 or NSE_FO|54321 or NSE_INDEX|Nifty 50)
     if "|" in raw:
         if raw in MASTER_CACHE["by_key"]:
             return MASTER_CACHE["by_key"][raw]
@@ -187,7 +190,6 @@ def resolve_instrument(symbol_or_key):
             "underlying_key": raw
         }
 
-    # Index aliases
     if upper in INDEX_KEY_MAP:
         ikey = INDEX_KEY_MAP[upper]
         if ikey in MASTER_CACHE["by_key"]:
@@ -209,7 +211,6 @@ def resolve_instrument(symbol_or_key):
     if upper in MASTER_CACHE["by_symbol"]:
         return MASTER_CACHE["by_symbol"][upper]
 
-    # Partial fallback search
     for rec in MASTER_CACHE["eq_list"]:
         if rec["symbol"] == upper:
             return rec
@@ -241,7 +242,6 @@ def fetch_upstox_candles(instrument_key, tf):
     try:
         res = upstox_get(url)
         raw_candles = res.get("data", {}).get("candles", [])
-        # If intraday is empty (before market open / weekend), fallback to last 5 days 1-min/15-min
         if not raw_candles and tf == "1D":
             from_date = (today - timedelta(days=5)).strftime("%Y-%m-%d")
             fb_url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/15minute/{to_date}/{from_date}"
@@ -249,7 +249,6 @@ def fetch_upstox_candles(instrument_key, tf):
             raw_candles = res.get("data", {}).get("candles", [])
 
         for c in reversed(raw_candles):
-            # Format: [timestamp_iso, open, high, low, close, volume, oi]
             dt = datetime.fromisoformat(c[0])
             ts = int(dt.timestamp())
             candles.append({
@@ -313,7 +312,6 @@ def search_instruments():
         hay = f"{rec['symbol']} {rec['name']} {rec['underlying_symbol']} {rec['expiry']} {int(rec['strike_price']) if rec['strike_price'] else ''} {rec['instrument_type']}".upper()
         return all(t in hay for t in tokens)
 
-    # 1. Indices first
     if seg_filter in ("ALL", "INDEX"):
         for rec in MASTER_CACHE["index_list"]:
             if matches(rec):
@@ -321,9 +319,7 @@ def search_instruments():
                 if len(results) >= 12:
                     break
 
-    # 2. Cash Equities (NSE_EQ & BSE_EQ)
     if seg_filter in ("ALL", "EQ"):
-        # Exact/prefix matches first
         for rec in MASTER_CACHE["eq_list"]:
             if rec["symbol"].startswith(tokens[0]) and matches(rec):
                 results.append(rec)
@@ -336,7 +332,6 @@ def search_instruments():
                     if len(results) >= 35:
                         break
 
-    # 3. F&O Contracts (NSE_FO & BSE_FO: Options CE/PE & Futures)
     if seg_filter in ("ALL", "FO") and len(results) < 60:
         for rec in MASTER_CACHE["fo_list"]:
             if matches(rec):
@@ -378,7 +373,7 @@ def get_stock_quote():
             open_p = float(ohlc.get("open") or price)
             high_p = float(ohlc.get("high") or price)
             low_p = float(ohlc.get("low") or price)
-            prev_close = float(ohlc.get("close") or item.get("net_change") and (price - float(item.get("net_change"))) or price)
+            prev_close = float(ohlc.get("close") or (price - float(item.get("net_change") or 0)) or price)
             oi = int(item.get("oi") or 0)
             volume = int(item.get("volume") or 0)
             if price > 0:
@@ -438,7 +433,6 @@ def get_stock_quote():
 
 @app.route("/api/fo-chain")
 def get_fo_chain():
-    """Returns all Expiries, Futures, and Live Option Chain (CE/PE Strikes + Lot Size) for any Index or F&O Stock."""
     raw_sym = str(request.args.get("symbol", "")).upper().strip()
     req_expiry = str(request.args.get("expiry", "")).strip()
     load_upstox_instruments()
@@ -447,7 +441,6 @@ def get_fo_chain():
     contracts = MASTER_CACHE["fo_by_underlying"].get(und_sym, [])
 
     if not contracts:
-        # Try resolving symbol first
         rec = resolve_instrument(raw_sym)
         if rec and rec.get("underlying_symbol"):
             und_sym = rec["underlying_symbol"]
@@ -460,7 +453,6 @@ def get_fo_chain():
     active_expiry = req_expiry if req_expiry in expiries else (expiries[0] if expiries else "")
     lot_size = contracts[0]["lot_size"]
 
-    # Get underlying spot price to center ATM strikes
     spot_price = 0.0
     und_rec = resolve_instrument(und_sym)
     if und_rec:
@@ -479,7 +471,6 @@ def get_fo_chain():
     exp_options = [c for c in contracts if c["instrument_type"] in ("CE", "PE") and c["expiry"] == active_expiry]
     strikes = sorted({c["strike_price"] for c in exp_options})
 
-    # Pick up to 24 strikes closest to Spot Price so live quotes load super fast
     if spot_price > 0 and len(strikes) > 24:
         strikes_by_dist = sorted(strikes, key=lambda s: abs(s - spot_price))[:24]
         selected_strikes = sorted(strikes_by_dist)
@@ -488,7 +479,6 @@ def get_fo_chain():
 
     filtered_opts = [c for c in exp_options if c["strike_price"] in selected_strikes]
 
-    # Batch fetch live LTP + OI for Futures and Selected Options
     keys_to_quote = [f["instrument_key"] for f in futures[:3]] + [o["instrument_key"] for o in filtered_opts]
     live_quotes = {}
     if keys_to_quote:
