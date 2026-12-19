@@ -8,6 +8,14 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 
+try:
+    from smart_layers import get_fundamental_health, get_news_and_earnings
+except Exception:
+    def get_fundamental_health(symbol, exchange="NSE"):
+        return {"status": "WAIT", "label": "MANUAL", "detail": "Module not loaded", "score": 0}
+    def get_news_and_earnings(symbol, exchange="NSE"):
+        return {"status": "WAIT", "label": "MANUAL", "detail": "Module not loaded", "headlines": []}
+
 app = Flask(__name__)
 
 
@@ -364,7 +372,6 @@ def compute_pro_analysis(candles):
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
-    vols = [c["volume"] for c in candles]
     last = candles[-1]
     curr_price = last["close"]
 
@@ -408,8 +415,10 @@ def compute_pro_analysis(candles):
 
     # 3. SWING HIGHS & LOWS (Foundation for SMC, Fib, Trendlines)
     swing_highs, swing_lows = _find_swings(candles, left=3, right=2)
-    recent_high = max(highs[-60:])
-    recent_low = min(lows[-60:])
+    win_highs = highs[-60:]
+    win_lows = lows[-60:]
+    recent_high = max(win_highs)
+    recent_low = min(win_lows)
     last_sh = swing_highs[-1][2] if swing_highs else recent_high
     last_sl = swing_lows[-1][2] if swing_lows else recent_low
 
@@ -447,7 +456,6 @@ def compute_pro_analysis(candles):
     for i in range(2, len(candles)):
         c0 = candles[i - 2]
         c2 = candles[i]
-        # Bullish FVG: candle[i].low > candle[i-2].high
         if c2["low"] > c0["high"] and curr_price >= c0["high"]:
             fvgs.append({
                 "type": "BULLISH_FVG",
@@ -455,7 +463,6 @@ def compute_pro_analysis(candles):
                 "bottom": round(c0["high"], 2),
                 "time": candles[i - 1]["time"]
             })
-        # Bearish FVG: candle[i].high < candle[i-2].low
         elif c2["high"] < c0["low"] and curr_price <= c0["low"]:
             fvgs.append({
                 "type": "BEARISH_FVG",
@@ -476,7 +483,6 @@ def compute_pro_analysis(candles):
         body_c = abs(c["close"] - c["open"])
         body_nxt = abs(nxt["close"] - nxt["open"])
         if body_c > 0 and body_nxt > body_c * 1.8:
-            # Bearish candle followed by strong bullish impulse -> Bullish OB
             if c["close"] < c["open"] and nxt["close"] > nxt["open"] and curr_price >= c["low"]:
                 order_blocks.append({
                     "type": "BULLISH_OB",
@@ -484,7 +490,6 @@ def compute_pro_analysis(candles):
                     "bottom": round(c["low"], 2),
                     "time": c["time"]
                 })
-            # Bullish candle followed by strong bearish impulse -> Bearish OB
             elif c["close"] > c["open"] and nxt["close"] < nxt["open"] and curr_price <= c["high"]:
                 order_blocks.append({
                     "type": "BEARISH_OB",
@@ -497,9 +502,9 @@ def compute_pro_analysis(candles):
         "SELL" if (active_obs and active_obs[-1]["type"] == "BEARISH_OB") else "NEUTRAL"
     )
 
-    # 7. FIBONACCI RETRACEMENT (Auto Swing High to Swing Low)
+    # 7. FIBONACCI RETRACEMENT (Consistent 60-candle window)
     fib_diff = max(recent_high - recent_low, 0.01)
-    is_upswing = highs[-30:].index(max(highs[-30:])) >= lows[-30:].index(min(lows[-30:])) if len(highs) >= 30 else True
+    is_upswing = win_highs.index(recent_high) >= win_lows.index(recent_low)
     if is_upswing:
         fib_levels = {
             "0.0": round(recent_high, 2),
@@ -568,7 +573,7 @@ def compute_pro_analysis(candles):
         dt = datetime.fromtimestamp(c["time"], tz=IST)
         if dt.date() == today_date:
             mins = dt.hour * 60 + dt.minute
-            if 690 <= mins <= 810:  # 11:30 AM to 1:30 PM IST
+            if 690 <= mins <= 810:
                 london_box_candles.append(c)
 
     if london_box_candles:
@@ -869,7 +874,13 @@ def get_fo_chain():
             contracts = MASTER_CACHE["fo_by_underlying"].get(und_sym, [])
 
     if not contracts:
-        return jsonify({"has_fo": False, "underlying": und_sym, "expiries": [], "futures": [], "options": []})
+        return jsonify({
+            "has_fo": False,
+            "underlying": und_sym,
+            "expiries": [],
+            "futures": [],
+            "chain": []
+        })
 
     expiries = sorted({c["expiry"] for c in contracts if c["expiry"]})
     active_expiry = req_expiry if req_expiry in expiries else (expiries[0] if expiries else "")
@@ -1006,6 +1017,19 @@ def get_top_ticker():
         "fo_total": len(MASTER_CACHE["fo_list"]),
         "indices": indices_out,
         "trending": trending_out
+    })
+
+
+@app.route("/api/smart-layers")
+def api_smart_layers():
+    symbol = str(request.args.get("symbol", "")).strip().upper()
+    exchange = str(request.args.get("exchange", "NSE")).strip().upper()
+    if not symbol:
+        return jsonify({"error": "symbol required"}), 400
+    return jsonify({
+        "symbol": symbol,
+        "fundamentals": get_fundamental_health(symbol, exchange),
+        "news": get_news_and_earnings(symbol, exchange),
     })
 
 
