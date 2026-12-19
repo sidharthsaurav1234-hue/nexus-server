@@ -5,6 +5,7 @@ import math
 import time
 import urllib.request
 import urllib.parse
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 
@@ -236,40 +237,50 @@ def fetch_upstox_candles(instrument_key, tf):
     to_date = today.strftime("%Y-%m-%d")
 
     if tf == "1D":
-        url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/1minute"
+        candidate_urls = [
+            f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/1minute",
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/15minute/{to_date}/{(today - timedelta(days=10)).strftime('%Y-%m-%d')}",
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/30minute/{to_date}/{(today - timedelta(days=15)).strftime('%Y-%m-%d')}",
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{(today - timedelta(days=30)).strftime('%Y-%m-%d')}"
+        ]
     elif tf == "5D":
-        from_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-        url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/15minute/{to_date}/{from_date}"
+        from_date = (today - timedelta(days=10)).strftime("%Y-%m-%d")
+        candidate_urls = [
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/15minute/{to_date}/{from_date}",
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{(today - timedelta(days=30)).strftime('%Y-%m-%d')}"
+        ]
     elif tf == "1M":
         from_date = (today - timedelta(days=32)).strftime("%Y-%m-%d")
-        url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{from_date}"
+        candidate_urls = [
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{from_date}"
+        ]
     else:
         from_date = (today - timedelta(days=95)).strftime("%Y-%m-%d")
-        url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{from_date}"
+        candidate_urls = [
+            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{to_date}/{from_date}"
+        ]
 
     candles = []
-    try:
-        res = upstox_get(url)
-        raw_candles = res.get("data", {}).get("candles", [])
-        if not raw_candles and tf == "1D":
-            from_date = (today - timedelta(days=5)).strftime("%Y-%m-%d")
-            fb_url = f"https://api.upstox.com/v2/historical-candle/{encoded_key}/15minute/{to_date}/{from_date}"
-            res = upstox_get(fb_url)
+    for url in candidate_urls:
+        try:
+            res = upstox_get(url)
             raw_candles = res.get("data", {}).get("candles", [])
-
-        for c in reversed(raw_candles):
-            dt = datetime.fromisoformat(c[0])
-            ts = int(dt.timestamp())
-            candles.append({
-                "time": ts,
-                "open": float(c[1]),
-                "high": float(c[2]),
-                "low": float(c[3]),
-                "close": float(c[4]),
-                "volume": int(c[5] or 0)
-            })
-    except Exception:
-        pass
+            if raw_candles:
+                for c in reversed(raw_candles):
+                    dt = datetime.fromisoformat(c[0])
+                    ts = int(dt.timestamp())
+                    candles.append({
+                        "time": ts,
+                        "open": float(c[1]),
+                        "high": float(c[2]),
+                        "low": float(c[3]),
+                        "close": float(c[4]),
+                        "volume": int(c[5] or 0)
+                    })
+                if candles:
+                    break
+        except Exception:
+            continue
     return candles
 
 
@@ -780,6 +791,7 @@ def get_stock_quote():
     quote_url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={encoded_key}"
 
     source = "BACKUP_FEED"
+    quote_error = ""
     price = 0.0
     open_p = 0.0
     high_p = 0.0
@@ -803,8 +815,12 @@ def get_stock_quote():
             volume = int(item.get("volume") or 0)
             if price > 0:
                 source = "UPSTOX_LIVE"
-    except Exception:
-        pass
+        else:
+            quote_error = "EMPTY_QUOTE_DATA"
+    except urllib.error.HTTPError as e:
+        quote_error = f"HTTP_{e.code}"
+    except Exception as e:
+        quote_error = type(e).__name__
 
     candles = fetch_upstox_candles(ikey, tf)
     two_h, two_l, hist_prev_c = fetch_upstox_daily_2d(ikey)
@@ -816,6 +832,16 @@ def get_stock_quote():
         high_p = max(c["high"] for c in candles)
         low_p = min(c["low"] for c in candles)
         prev_close = hist_prev_c or candles[0]["open"]
+        if source == "BACKUP_FEED":
+            source = "UPSTOX_HISTORICAL"
+    elif price <= 0 and hist_prev_c > 0:
+        price = hist_prev_c
+        open_p = hist_prev_c
+        high_p = two_h if two_h > 0 else hist_prev_c
+        low_p = two_l if two_l > 0 else hist_prev_c
+        prev_close = hist_prev_c
+        if source == "BACKUP_FEED":
+            source = "UPSTOX_HISTORICAL"
 
     if high_p <= 0:
         high_p = price
@@ -833,6 +859,7 @@ def get_stock_quote():
 
     return jsonify({
         "source": source,
+        "quote_error": quote_error,
         "instrument_key": ikey,
         "symbol": rec["symbol"],
         "name": rec["name"],
